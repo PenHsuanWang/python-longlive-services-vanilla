@@ -1,0 +1,84 @@
+# 專案憲法與設計紅線 (.speckit.constitution)
+# 服務名稱：Vanilla Python Long-Lived Daemon
+
+> [!WARNING]
+> 本文件是本服務的底層核心憲法。
+> 任何開發人員與 AI Agent 在生成、重構或修改程式碼時，**絕對不得違背**以下規則。
+> 本文件是 **Single Source of Truth** 的基礎層：修改任何技術堆疊或架構紅線前，必須先更新本文件，再由 AI 重新生成受影響的程式碼。
+
+---
+
+## 1. 執行環境與依賴管理 (Environment & Dependencies)
+
+* **運行環境**：必須使用 **Python 3.12+**，強制啟用非同步語法（`asyncio`）。
+* **套件管理**：本服務強制使用 **uv**。任何時候嚴禁直接呼叫 `pip` 或建立 `poetry` 配置。
+* **程式碼品質**：強制使用 **Ruff** 進行靜態檢查、排版與 Linter 約束。提交前必須通過 `ruff check` 與 `ruff format --check`。
+
+### 1.1 允許引入的外部依賴清單（最小化原則）
+
+| 套件 | 用途 | 允許版本 |
+| :--- | :--- | :--- |
+| `pydantic-settings` | 強型別環境變數配置驗證 | `>=2.0` |
+| `redis` | 選用：Redis Streams 任務佇列（僅在有外部佇列需求時引入） | `>=5.0` |
+
+> [!CAUTION]
+> **最小化原則 (Minimal Footprint)**：本服務為純底層常駐服務，**嚴禁引入以下類別的套件**：
+> - **任何 Web 框架**：FastAPI、Flask、Django、aiohttp、Starlette、uvicorn 等。
+> - **任何 HTTP Server 或 ASGI/WSGI 伺服器**。
+> - **ORM 框架**：SQLAlchemy、Tortoise-ORM 等。若有資料庫需求，直接使用原生驅動（如 `asyncpg`）。
+> - **任何任務佇列框架**：Celery、Dramatiq、RQ 等，一律採用 `asyncio.Queue` 或 Redis Streams 替代。
+> - **Prometheus Client** 的 HTTP 暴露模式。可觀測性透過結構化日誌實現，不暴露任何 HTTP Port。
+
+---
+
+## 2. 架構風格與設計原則 (Architecture & Principles)
+
+* **六角架構 (Hexagonal Architecture / Ports and Adapters)**：
+  * 必須嚴格遵守**依賴反轉原則 (DIP)**：高層模組不應依賴低層模組，兩者都應依賴抽象。
+  * **核心領域層 (Domain Layer)** 必須保持絕對純潔，嚴禁導入任何基礎設施庫（`redis`、`asyncpg`、任何 I/O 庫）。
+  * **適配器層 (Adapter Layer)** 負責處理具體的外部 I/O 實現，透過 Domain 定義的 Port (Abstract Interface) 與上層解耦。
+
+---
+
+## 3. 類型與編碼風格規範 (Coding Standards)
+
+* **現代 Typing 系統 (Python 3.10+)**：
+  * **禁止**使用舊版 `typing` 的 `List`、`Dict`、`Union`、`Optional` 等。
+  * **必須**使用內置泛型：`list[str]`、`dict[str, int]`、`tuple[int, ...]`。
+  * 聯合類型必須使用 `|` 運算子（例如：`int | str`，`float | None`）。
+  * 所有公開函數與方法的引數及回傳值，必須標註完整的類型提示。
+* **文件字串 (Docstrings)**：
+  * 所有公開模組、類別與方法必須含有 **Sphinx/reST 格式**的 Docstring。
+  * 描述「為何 (Why)」與「做什麼 (What)」，禁止手動重複聲明已有類型提示的類型資訊。
+* **錯誤處理哲學**：
+  * 優先採用 **EAFP** (`try...except`)，合理處理 I/O 與字典訪問。
+  * 函數入口處設置 **Guard Clauses**，若條件不符則立即 return 或 raise，避免深層巢狀。
+
+---
+
+## 4. 常駐服務進程管理絕對紅線 (Daemon Red Lines)
+
+以下規則專門針對 Python 常駐服務的穩定性設計，**不得以任何理由違背**：
+
+* **優雅停機 (Graceful Shutdown)**：
+  * 服務必須監聽 `SIGTERM` 與 `SIGINT` 信號。
+  * 收到關閉信號後，必須停止拉取新任務（Draining），等待當前進行中的任務完成（或達到最大等待超時）才可退出。
+  * 進程必須以 Exit Code `0` 正常退出（非強制 Kill）。
+
+* **Fail-Fast 啟動**：
+  * 服務在初始化時必須驗證所有配置（透過 `pydantic-settings`）。
+  * 若有任何必要的環境變數缺失或格式錯誤，必須**立即報錯退出**，嚴禁在配置不完整的狀態下靜默啟動。
+
+* **異步任務安全 (Async Task Safety)**：
+  * 所有背景 Loop 必須在最外層包含 `try...except Exception` 屏障，捕獲非致命錯誤後採用**指數退避算法**重試。
+  * 必須配置 `loop.set_exception_handler` 捕獲全局未處理的 asyncio 異常。
+  * 單一 Task 的崩潰**絕對不得**導致整個服務進程退出。
+
+* **健康檢查（無 Web 協定）**：
+  * 嚴禁使用任何 HTTP Server 暴露健康檢查端點。
+  * 必須採用**本地磁碟健康標記檔案** (`HEALTH_FILE_PATH`) 方案：Worker 每次成功完成一個循環後更新標記檔案的修改時間 (mtime)；外部監控透過 Shell 腳本校驗 mtime 是否在允許的超時閾值之內。
+
+* **連線池守護**：
+  * 連線池必須配置最大閒置時間與快活檢測 (Keep-Alive/Heartbeat)。
+  * 若偵測到斷線，必須在背景執行重連邏輯，**不得向外層拋出斷線異常**導致 Loop 崩潰。
+  * 在 `AppContainer` 關閉時，必須 `await` 所有連線關閉操作，避免遺留懸空連線 (dangling connection)。
